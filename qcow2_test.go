@@ -78,6 +78,20 @@ func diffOffset(a, b []byte) int {
 	return -1
 }
 
+// assertSparse checks that the qcow2 file on disk is significantly smaller
+// than the virtual image size, confirming that qemu-img actually produced a
+// sparse image rather than writing out all the zero regions.
+func assertSparse(t *testing.T, path string, virtualSize int64) {
+	t.Helper()
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() >= virtualSize/2 {
+		t.Fatalf("qcow2 file is %d bytes on disk for %d byte virtual size; not sparse", fi.Size(), virtualSize)
+	}
+}
+
 func TestImage(t *testing.T) {
 	requireQemuImg(t)
 	dir := t.TempDir()
@@ -139,6 +153,7 @@ func TestSparse(t *testing.T) {
 	rawPath := writeRaw(t, dir, data)
 	qcow2Path := filepath.Join(dir, "sparse.qcow2")
 	qemuConvert(t, rawPath, qcow2Path)
+	assertSparse(t, qcow2Path, size)
 
 	img := openImage(t, qcow2Path)
 	if img.Size() != size {
@@ -165,6 +180,7 @@ func TestSparseCompressed(t *testing.T) {
 	rawPath := writeRaw(t, dir, data)
 	qcow2Path := filepath.Join(dir, "sparse.qcow2")
 	qemuConvert(t, rawPath, qcow2Path, "-c")
+	assertSparse(t, qcow2Path, size)
 
 	img := openImage(t, qcow2Path)
 	if img.Size() != size {
@@ -286,6 +302,80 @@ func TestAllZeros(t *testing.T) {
 	rawPath := writeRaw(t, dir, data)
 	qcow2Path := filepath.Join(dir, "zeros.qcow2")
 	qemuConvert(t, rawPath, qcow2Path)
+	assertSparse(t, qcow2Path, size)
+
+	img := openImage(t, qcow2Path)
+	if img.Size() != size {
+		t.Fatalf("Size() = %d, want %d", img.Size(), size)
+	}
+
+	got := readAll(t, img)
+	if !bytes.Equal(got, data) {
+		t.Fatalf("data mismatch at offset %d", diffOffset(got, data))
+	}
+}
+
+func TestZstdCompressed(t *testing.T) {
+	requireQemuImg(t)
+	dir := t.TempDir()
+
+	const size = 1 << 20
+	data := make([]byte, size)
+	rand.Read(data)
+
+	rawPath := writeRaw(t, dir, data)
+	qcow2Path := filepath.Join(dir, "test.qcow2")
+	qemuConvert(t, rawPath, qcow2Path, "-c", "-o", "compression_type=zstd")
+
+	img := openImage(t, qcow2Path)
+	if img.Size() != size {
+		t.Fatalf("Size() = %d, want %d", img.Size(), size)
+	}
+
+	got := readAll(t, img)
+	if !bytes.Equal(got, data) {
+		t.Fatalf("data mismatch at offset %d", diffOffset(got, data))
+	}
+}
+
+func TestZstdSparseCompressed(t *testing.T) {
+	requireQemuImg(t)
+	dir := t.TempDir()
+
+	const size = 10 << 20
+	data := make([]byte, size)
+	rand.Read(data[0:4096])
+	rand.Read(data[1<<20 : 1<<20+4096])
+	rand.Read(data[5<<20 : 5<<20+8192])
+	rand.Read(data[size-4096:])
+
+	rawPath := writeRaw(t, dir, data)
+	qcow2Path := filepath.Join(dir, "sparse.qcow2")
+	qemuConvert(t, rawPath, qcow2Path, "-c", "-o", "compression_type=zstd")
+	assertSparse(t, qcow2Path, size)
+
+	img := openImage(t, qcow2Path)
+	if img.Size() != size {
+		t.Fatalf("Size() = %d, want %d", img.Size(), size)
+	}
+
+	got := readAll(t, img)
+	if !bytes.Equal(got, data) {
+		t.Fatalf("data mismatch at offset %d", diffOffset(got, data))
+	}
+}
+
+func TestZstdSmallCluster(t *testing.T) {
+	requireQemuImg(t)
+	dir := t.TempDir()
+
+	const size = 256 << 10
+	data := make([]byte, size)
+	rand.Read(data)
+
+	rawPath := writeRaw(t, dir, data)
+	qcow2Path := filepath.Join(dir, "test.qcow2")
+	qemuConvert(t, rawPath, qcow2Path, "-c", "-o", "cluster_size=4096,compression_type=zstd")
 
 	img := openImage(t, qcow2Path)
 	if img.Size() != size {

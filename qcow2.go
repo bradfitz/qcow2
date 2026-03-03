@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"sync"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 const (
@@ -41,6 +43,9 @@ type Image struct {
 
 	compMu    sync.Mutex
 	compCache map[int64][]byte
+
+	compressionType uint8 // 0 = deflate, 1 = zstd
+	zstdDec         *zstd.Decoder
 }
 
 // NewImage opens a qcow2 image for reading. The provided context is
@@ -118,8 +123,8 @@ func NewImage(ctx context.Context, r io.ReaderAt) (*Image, error) {
 			if n < 105 {
 				return nil, errors.New("qcow2: v3 header too small for compression type")
 			}
-			if buf[104] != 0 {
-				return nil, fmt.Errorf("qcow2: unsupported compression type %d (only deflate supported)", buf[104])
+			if buf[104] > 1 {
+				return nil, fmt.Errorf("qcow2: unsupported compression type %d", buf[104])
 			}
 		}
 	}
@@ -134,6 +139,15 @@ func NewImage(ctx context.Context, r io.ReaderAt) (*Image, error) {
 		clusterOffsetMask: (1 << uint(62-(clusterBits-8))) - 1,
 		l2Cache:           make(map[uint64][]uint64),
 		compCache:         make(map[int64][]byte),
+		compressionType:   buf[104],
+	}
+
+	if img.compressionType == 1 {
+		dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+		if err != nil {
+			return nil, fmt.Errorf("qcow2: initializing zstd decoder: %w", err)
+		}
+		img.zstdDec = dec
 	}
 
 	select {
@@ -276,21 +290,32 @@ func (img *Image) readCompressed(p []byte, ci int64, entry uint64, inCluster int
 	csize := nbSectors*512 - (coffset & 511)
 
 	cbuf := make([]byte, csize)
-	n, err := img.r.ReadAt(cbuf, coffset)
-	if n == 0 && err != nil {
+	if _, err := img.r.ReadAt(cbuf, coffset); err != nil && err != io.EOF {
 		return 0, fmt.Errorf("qcow2: reading compressed cluster %d: %w", ci, err)
 	}
-	cbuf = cbuf[:n]
 
-	dec := flate.NewReader(bytes.NewReader(cbuf))
-	decompressed := make([]byte, img.clusterSize)
-	dn, err := io.ReadFull(dec, decompressed)
-	dec.Close()
-	if err != nil && err != io.ErrUnexpectedEOF {
-		return 0, fmt.Errorf("qcow2: decompressing cluster %d: %w", ci, err)
-	}
-	if int64(dn) < img.clusterSize {
-		clear(decompressed[dn:])
+	var decompressed []byte
+	switch img.compressionType {
+	case 0: // deflate
+		dec := flate.NewReader(bytes.NewReader(cbuf))
+		decompressed = make([]byte, img.clusterSize)
+		dn, err := io.ReadFull(dec, decompressed)
+		dec.Close()
+		if err != nil && err != io.ErrUnexpectedEOF {
+			return 0, fmt.Errorf("qcow2: decompressing cluster %d: %w", ci, err)
+		}
+		if int64(dn) < img.clusterSize {
+			clear(decompressed[dn:])
+		}
+	case 1: // zstd
+		var err error
+		decompressed, err = img.zstdDec.DecodeAll(cbuf, make([]byte, 0, img.clusterSize))
+		if err != nil && int64(len(decompressed)) < img.clusterSize {
+			return 0, fmt.Errorf("qcow2: decompressing cluster %d: %w", ci, err)
+		}
+		if int64(len(decompressed)) < img.clusterSize {
+			decompressed = append(decompressed, make([]byte, img.clusterSize-int64(len(decompressed)))...)
+		}
 	}
 
 	img.compMu.Lock()
