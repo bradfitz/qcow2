@@ -1,10 +1,11 @@
-// Package qcow2 reads qcow2 disk images.
+// Package qcow2 provides read-only access to qcow2 disk images,
+// including images with deflate or zstd compression.
+// Writing qcow2 images is not supported.
 package qcow2
 
 import (
 	"bytes"
 	"compress/flate"
-	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -49,15 +50,9 @@ type Image struct {
 	bufPool         sync.Pool // *[]byte of len clusterSize
 }
 
-// NewImage opens a qcow2 image for reading. The provided context is
-// only used for the duration of this call. The returned [*Image] is
-// safe for concurrent use.
-func NewImage(ctx context.Context, r io.ReaderAt) (*Image, error) {
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	default:
-	}
+// Open opens a qcow2 image for reading.
+// The returned [*Image] is safe for concurrent use.
+func Open(r io.ReaderAt) (*Image, error) {
 
 	var buf [112]byte
 	n, _ := r.ReadAt(buf[:], 0)
@@ -157,12 +152,6 @@ func NewImage(ctx context.Context, r io.ReaderAt) (*Image, error) {
 			return nil, fmt.Errorf("qcow2: initializing zstd decoder: %w", err)
 		}
 		img.zstdDec = dec
-	}
-
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	default:
 	}
 
 	l1Bytes := make([]byte, int(l1Size)*8)

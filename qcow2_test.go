@@ -41,7 +41,7 @@ func openImage(t *testing.T, path string) *qcow2.Image {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { f.Close() })
-	img, err := qcow2.NewImage(t.Context(), f)
+	img, err := qcow2.Open(f)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -403,7 +403,7 @@ func BenchmarkRead(b *testing.B) {
 	}
 	b.Cleanup(func() { f.Close() })
 
-	img, err := qcow2.NewImage(b.Context(), f)
+	img, err := qcow2.Open(f)
 	if err != nil {
 		b.Fatal(err)
 	}
