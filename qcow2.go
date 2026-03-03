@@ -11,6 +11,7 @@ import (
 	"compress/flate"
 	"encoding/binary"
 	"errors"
+	"expvar"
 	"fmt"
 	"io"
 	"sync"
@@ -24,14 +25,61 @@ const (
 	oflagZero       = uint64(1)
 	l1eOffsetMask   = uint64(0x00fffffffffffe00)
 	l2eOffsetMask   = uint64(0x00fffffffffffe00)
-	compCacheMax    = 64
+	// defaultCompCacheMax is the maximum number of decompressed
+	// clusters to cache. Each entry is one cluster (typically 64 KB),
+	// so 64 entries uses up to 4 MB with default cluster sizes. This
+	// avoids re-decompressing the same cluster on back-to-back reads
+	// within a cluster boundary. When full, all entries are evicted
+	// and their buffers returned to the sync.Pool for reuse.
+	//
+	// TODO: maybe make this tunable by the user, if profiles ever
+	// suggest that matters.
+	defaultCompCacheMax = 64
+
+	// l2CacheMax is the maximum number of L2 tables to cache. Each
+	// L2 table is one cluster (typically 64 KB) and maps one
+	// cluster's worth of L2 entries, covering clusterSize/8 *
+	// clusterSize bytes of virtual space (512 MB with 64 KB
+	// clusters). 1024 cached tables thus covers up to 512 GB of
+	// virtual address space. Without a cap, a malicious image with
+	// many distinct L1→L2 pointers could cause unbounded memory
+	// growth. When the cache is full we discard all entries; this is
+	// simple and acceptable because L2 tables are cheap to re-read.
+	l2CacheMax = 1024
+
+	// maxL1Bytes is the maximum L1 table size we'll allocate. 32 MB
+	// covers virtual images up to 256 TB with 64 KB clusters, which
+	// is far beyond any realistic image.
+	maxL1Bytes = 32 << 20
 )
 
 var _ io.ReaderAt = (*Image)(nil)
 
+// Stats contains counters for an [Image]. All fields are safe for
+// concurrent access.
+type Stats struct {
+	Reads              expvar.Int // number of ReadAt calls
+	BytesRead          expvar.Int // total virtual bytes returned
+	ClusterReads       expvar.Int // total cluster-level read operations
+	ClusterHoles       expvar.Int // reads served from unallocated or zero clusters
+	ClusterStandard    expvar.Int // reads served from standard (uncompressed) clusters
+	ClusterCompressed  expvar.Int // reads served from compressed clusters
+	L2CacheHits        expvar.Int // L2 table found in cache
+	L2CacheMisses      expvar.Int // L2 table read from underlying reader
+	L2CacheEvictions   expvar.Int // L2 cache full clears
+	CompCacheHits      expvar.Int // decompressed cluster found in cache
+	CompCacheMisses    expvar.Int // cluster required decompression
+	CompCacheEvictions expvar.Int // decompressed cluster cache full clears
+}
+
 // Image is a read-only qcow2 disk image.
 // It implements [io.ReaderAt] over the virtual disk contents.
 type Image struct {
+	// Stats are incremented by the library during reads. Exporting
+	// them to expvar, Prometheus, or other monitoring systems is
+	// left to the caller.
+	Stats
+
 	r           io.ReaderAt
 	size        int64
 	clusterBits uint32
@@ -84,6 +132,9 @@ func Open(r io.ReaderAt) (*Image, error) {
 	}
 
 	vsize := binary.BigEndian.Uint64(buf[24:32])
+	if int64(vsize) <= 0 {
+		return nil, fmt.Errorf("qcow2: invalid image size %d", vsize)
+	}
 
 	cryptMethod := binary.BigEndian.Uint32(buf[32:36])
 	if cryptMethod != 0 {
@@ -91,6 +142,18 @@ func Open(r io.ReaderAt) (*Image, error) {
 	}
 
 	l1Size := binary.BigEndian.Uint32(buf[36:40])
+	if int64(l1Size)*8 > maxL1Bytes {
+		return nil, fmt.Errorf("qcow2: L1 table too large: %d entries (%d bytes)", l1Size, int64(l1Size)*8)
+	}
+	// Verify L1 size is consistent with the virtual image size.
+	// Each L2 table covers (clusterSize/8) clusters, so the L1 table
+	// needs ceil(totalClusters / l2Entries) entries.
+	clusterSize := int64(1) << clusterBits
+	l2Entries := clusterSize / 8
+	maxL1Entries := (int64(vsize) + clusterSize*l2Entries - 1) / (clusterSize * l2Entries)
+	if int64(l1Size) > maxL1Entries {
+		return nil, fmt.Errorf("qcow2: L1 table size %d exceeds maximum %d for image size %d", l1Size, maxL1Entries, vsize)
+	}
 	l1TableOffset := binary.BigEndian.Uint64(buf[40:48])
 
 	if version == 3 {
@@ -132,7 +195,7 @@ func Open(r io.ReaderAt) (*Image, error) {
 		r:                 r,
 		size:              int64(vsize),
 		clusterBits:       clusterBits,
-		clusterSize:       1 << clusterBits,
+		clusterSize:       clusterSize,
 		csizeShift:        uint(62 - (clusterBits - 8)),
 		csizeMask:         (1 << (clusterBits - 8)) - 1,
 		clusterOffsetMask: (1 << uint(62-(clusterBits-8))) - 1,
@@ -141,7 +204,6 @@ func Open(r io.ReaderAt) (*Image, error) {
 		compressionType:   buf[104],
 	}
 
-	clusterSize := img.clusterSize
 	img.bufPool = sync.Pool{
 		New: func() any {
 			b := make([]byte, clusterSize)
@@ -184,6 +246,8 @@ func (img *Image) ReadAt(p []byte, off int64) (int, error) {
 		return 0, io.EOF
 	}
 
+	img.Reads.Add(1)
+
 	total := 0
 	for len(p) > 0 && off < img.size {
 		inCluster := off & (img.clusterSize - 1)
@@ -198,6 +262,7 @@ func (img *Image) ReadAt(p []byte, off int64) (int, error) {
 		}
 	}
 
+	img.BytesRead.Add(int64(total))
 	if len(p) > 0 {
 		return total, io.EOF
 	}
@@ -211,13 +276,17 @@ func (img *Image) readFromCluster(p []byte, off int64) (int, error) {
 	l1i := ci / l2Count
 	l2i := ci % l2Count
 
+	img.ClusterReads.Add(1)
+
 	if l1i >= int64(len(img.l1Table)) {
+		img.ClusterHoles.Add(1)
 		clear(p)
 		return len(p), nil
 	}
 
 	l2Off := img.l1Table[l1i] & l1eOffsetMask
 	if l2Off == 0 {
+		img.ClusterHoles.Add(1)
 		clear(p)
 		return len(p), nil
 	}
@@ -230,20 +299,24 @@ func (img *Image) readFromCluster(p []byte, off int64) (int, error) {
 	entry := l2[l2i]
 
 	if entry&oflagCompressed != 0 {
+		img.ClusterCompressed.Add(1)
 		return img.readCompressed(p, ci, entry, inCluster)
 	}
 
 	if entry&oflagZero != 0 {
+		img.ClusterHoles.Add(1)
 		clear(p)
 		return len(p), nil
 	}
 
 	host := entry & l2eOffsetMask
 	if host == 0 {
+		img.ClusterHoles.Add(1)
 		clear(p)
 		return len(p), nil
 	}
 
+	img.ClusterStandard.Add(1)
 	n, err := img.r.ReadAt(p, int64(host)+inCluster)
 	if n == len(p) {
 		return n, nil
@@ -255,9 +328,11 @@ func (img *Image) getL2Table(off uint64) ([]uint64, error) {
 	img.mu.Lock()
 	if t, ok := img.l2Cache[off]; ok {
 		img.mu.Unlock()
+		img.L2CacheHits.Add(1)
 		return t, nil
 	}
 	img.mu.Unlock()
+	img.L2CacheMisses.Add(1)
 
 	buf := make([]byte, img.clusterSize)
 	if _, err := img.r.ReadAt(buf, int64(off)); err != nil {
@@ -271,6 +346,10 @@ func (img *Image) getL2Table(off uint64) ([]uint64, error) {
 	}
 
 	img.mu.Lock()
+	if len(img.l2Cache) >= l2CacheMax {
+		clear(img.l2Cache)
+		img.L2CacheEvictions.Add(1)
+	}
 	img.l2Cache[off] = t
 	img.mu.Unlock()
 
@@ -282,14 +361,23 @@ func (img *Image) readCompressed(p []byte, ci int64, entry uint64, inCluster int
 	if bp, ok := img.compCache[ci]; ok {
 		n := copy(p, (*bp)[inCluster:])
 		img.compMu.Unlock()
+		img.CompCacheHits.Add(1)
 		return n, nil
 	}
 	img.compMu.Unlock()
+	img.CompCacheMisses.Add(1)
 
 	desc := entry & 0x3fffffffffffffff
 	coffset := int64(desc & img.clusterOffsetMask)
 	nbSectors := int64((desc>>img.csizeShift)&img.csizeMask) + 1
 	csize := nbSectors*512 - (coffset & 511)
+
+	if coffset < 0 {
+		return 0, fmt.Errorf("qcow2: invalid compressed offset for cluster %d", ci)
+	}
+	if csize <= 0 || csize > img.clusterSize*2 {
+		return 0, fmt.Errorf("qcow2: invalid compressed size %d for cluster %d", csize, ci)
+	}
 
 	// Use a pooled buffer for the compressed data read when it fits.
 	var cbuf []byte
@@ -343,7 +431,8 @@ func (img *Image) readCompressed(p []byte, ci int64, entry uint64, inCluster int
 	}
 
 	img.compMu.Lock()
-	if len(img.compCache) >= compCacheMax {
+	if len(img.compCache) >= defaultCompCacheMax {
+		img.CompCacheEvictions.Add(1)
 		for k, v := range img.compCache {
 			img.bufPool.Put(v)
 			delete(img.compCache, k)
