@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Brad Fitzpatrick. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 package qcow2_test
 
 import (

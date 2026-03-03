@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Brad Fitzpatrick. All rights reserved.
+// SPDX-License-Identifier: MIT
+
 // Package qcow2 provides read-only access to qcow2 disk images,
 // including images with deflate or zstd compression.
 // Writing qcow2 images is not supported.
