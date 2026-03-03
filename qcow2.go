@@ -42,10 +42,11 @@ type Image struct {
 	l2Cache map[uint64][]uint64
 
 	compMu    sync.Mutex
-	compCache map[int64][]byte
+	compCache map[int64]*[]byte
 
 	compressionType uint8 // 0 = deflate, 1 = zstd
 	zstdDec         *zstd.Decoder
+	bufPool         sync.Pool // *[]byte of len clusterSize
 }
 
 // NewImage opens a qcow2 image for reading. The provided context is
@@ -138,12 +139,20 @@ func NewImage(ctx context.Context, r io.ReaderAt) (*Image, error) {
 		csizeMask:         (1 << (clusterBits - 8)) - 1,
 		clusterOffsetMask: (1 << uint(62-(clusterBits-8))) - 1,
 		l2Cache:           make(map[uint64][]uint64),
-		compCache:         make(map[int64][]byte),
+		compCache:         make(map[int64]*[]byte),
 		compressionType:   buf[104],
 	}
 
+	clusterSize := img.clusterSize
+	img.bufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, clusterSize)
+			return &b
+		},
+	}
+
 	if img.compressionType == 1 {
-		dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+		dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(0))
 		if err != nil {
 			return nil, fmt.Errorf("qcow2: initializing zstd decoder: %w", err)
 		}
@@ -278,9 +287,10 @@ func (img *Image) getL2Table(off uint64) ([]uint64, error) {
 
 func (img *Image) readCompressed(p []byte, ci int64, entry uint64, inCluster int64) (int, error) {
 	img.compMu.Lock()
-	if data, ok := img.compCache[ci]; ok {
+	if bp, ok := img.compCache[ci]; ok {
+		n := copy(p, (*bp)[inCluster:])
 		img.compMu.Unlock()
-		return copy(p, data[inCluster:]), nil
+		return n, nil
 	}
 	img.compMu.Unlock()
 
@@ -289,41 +299,67 @@ func (img *Image) readCompressed(p []byte, ci int64, entry uint64, inCluster int
 	nbSectors := int64((desc>>img.csizeShift)&img.csizeMask) + 1
 	csize := nbSectors*512 - (coffset & 511)
 
-	cbuf := make([]byte, csize)
+	// Use a pooled buffer for the compressed data read when it fits.
+	var cbuf []byte
+	var cbufp *[]byte
+	if csize <= img.clusterSize {
+		cbufp = img.bufPool.Get().(*[]byte)
+		cbuf = (*cbufp)[:csize]
+	} else {
+		cbuf = make([]byte, csize)
+	}
+
 	if _, err := img.r.ReadAt(cbuf, coffset); err != nil && err != io.EOF {
+		if cbufp != nil {
+			img.bufPool.Put(cbufp)
+		}
 		return 0, fmt.Errorf("qcow2: reading compressed cluster %d: %w", ci, err)
 	}
 
-	var decompressed []byte
+	// Get a pooled buffer for the decompressed output.
+	bp := img.bufPool.Get().(*[]byte)
+
 	switch img.compressionType {
 	case 0: // deflate
 		dec := flate.NewReader(bytes.NewReader(cbuf))
-		decompressed = make([]byte, img.clusterSize)
-		dn, err := io.ReadFull(dec, decompressed)
+		dn, err := io.ReadFull(dec, *bp)
 		dec.Close()
+		if cbufp != nil {
+			img.bufPool.Put(cbufp)
+		}
 		if err != nil && err != io.ErrUnexpectedEOF {
+			img.bufPool.Put(bp)
 			return 0, fmt.Errorf("qcow2: decompressing cluster %d: %w", ci, err)
 		}
 		if int64(dn) < img.clusterSize {
-			clear(decompressed[dn:])
+			clear((*bp)[dn:])
 		}
 	case 1: // zstd
-		var err error
-		decompressed, err = img.zstdDec.DecodeAll(cbuf, make([]byte, 0, img.clusterSize))
-		if err != nil && int64(len(decompressed)) < img.clusterSize {
+		result, err := img.zstdDec.DecodeAll(cbuf, (*bp)[:0])
+		if cbufp != nil {
+			img.bufPool.Put(cbufp)
+		}
+		if err != nil && int64(len(result)) < img.clusterSize {
+			img.bufPool.Put(bp)
 			return 0, fmt.Errorf("qcow2: decompressing cluster %d: %w", ci, err)
 		}
-		if int64(len(decompressed)) < img.clusterSize {
-			decompressed = append(decompressed, make([]byte, img.clusterSize-int64(len(decompressed)))...)
+		if n := int64(len(result)); n < img.clusterSize {
+			result = result[:img.clusterSize]
+			clear(result[n:])
 		}
+		*bp = result
 	}
 
 	img.compMu.Lock()
 	if len(img.compCache) >= compCacheMax {
-		clear(img.compCache)
+		for k, v := range img.compCache {
+			img.bufPool.Put(v)
+			delete(img.compCache, k)
+		}
 	}
-	img.compCache[ci] = decompressed
+	img.compCache[ci] = bp
+	n := copy(p, (*bp)[inCluster:])
 	img.compMu.Unlock()
 
-	return copy(p, decompressed[inCluster:]), nil
+	return n, nil
 }

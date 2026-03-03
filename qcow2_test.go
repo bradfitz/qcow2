@@ -3,7 +3,9 @@ package qcow2_test
 import (
 	"bytes"
 	"crypto/rand"
+	"flag"
 	"io"
+	mathrand "math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +13,8 @@ import (
 
 	"github.com/bradfitz/qcow2"
 )
+
+var benchFile = flag.String("bench-file", "", "qcow2 file to use for BenchmarkRead")
 
 func requireQemuImg(t *testing.T) {
 	t.Helper()
@@ -386,4 +390,39 @@ func TestZstdSmallCluster(t *testing.T) {
 	if !bytes.Equal(got, data) {
 		t.Fatalf("data mismatch at offset %d", diffOffset(got, data))
 	}
+}
+
+func BenchmarkRead(b *testing.B) {
+	if *benchFile == "" {
+		b.Skip("no --bench-file provided")
+	}
+
+	f, err := os.Open(*benchFile)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { f.Close() })
+
+	img, err := qcow2.NewImage(b.Context(), f)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	const readSize = 2 << 20 // 2 MB
+	maxOff := img.Size() - readSize
+	if maxOff <= 0 {
+		b.Fatalf("image too small (%d bytes) for 2 MB reads", img.Size())
+	}
+
+	b.SetBytes(readSize)
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		buf := make([]byte, readSize)
+		for pb.Next() {
+			off := mathrand.Int64N(maxOff)
+			if _, err := img.ReadAt(buf, off); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
