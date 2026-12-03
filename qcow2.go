@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 // Package qcow2 provides read-only access to qcow2 disk images,
-// including images with deflate or zstd compression.
+// including images with deflate or zstd compression and images with
+// backing files (see [OpenOptions]).
 // Writing qcow2 images is not supported.
 package qcow2
 
@@ -47,6 +48,14 @@ const (
 	// simple and acceptable because L2 tables are cheap to re-read.
 	l2CacheMax = 1024
 
+	// maxBackingNameLen is the maximum length of a backing file name,
+	// per the qcow2 spec.
+	maxBackingNameLen = 1023
+
+	// extBackingFormat is the header extension type of the backing
+	// file's format name.
+	extBackingFormat = 0xe2792aca
+
 	// maxL1Bytes is the maximum L1 table size we'll allocate. 32 MB
 	// covers virtual images up to 256 TB with 64 KB clusters, which
 	// is far beyond any realistic image.
@@ -61,7 +70,8 @@ type Stats struct {
 	Reads              expvar.Int // number of ReadAt calls
 	BytesRead          expvar.Int // total virtual bytes returned
 	ClusterReads       expvar.Int // total cluster-level read operations
-	ClusterHoles       expvar.Int // reads served from unallocated or zero clusters
+	ClusterHoles       expvar.Int // reads served from unallocated or zero clusters, without a backing image
+	ClusterBacking     expvar.Int // reads of unallocated clusters served from the backing image
 	ClusterStandard    expvar.Int // reads served from standard (uncompressed) clusters
 	ClusterCompressed  expvar.Int // reads served from compressed clusters
 	L2CacheHits        expvar.Int // L2 table found in cache
@@ -99,12 +109,45 @@ type Image struct {
 	compressionType uint8 // 0 = deflate, 1 = zstd
 	zstdDec         *zstd.Decoder
 	bufPool         sync.Pool // *[]byte of len clusterSize
+
+	backing     SizeReaderAt // or nil
+	backingSize int64        // backing.Size()
 }
 
-// Open opens a qcow2 image for reading.
+// SizeReaderAt is an [io.ReaderAt] with a size, such as the backing image
+// of a qcow2 image with a backing file. A [*Image] is a SizeReaderAt.
+type SizeReaderAt interface {
+	io.ReaderAt
+	Size() int64 // the size in bytes
+}
+
+// Options are options for [OpenOptions].
+type Options struct {
+	// OpenBacking opens the backing image of an image with a backing
+	// file. name is the backing file name recorded in the image, which
+	// QEMU resolves relative to the image's directory unless it's
+	// absolute. format is the recorded format of the backing file, such
+	// as "qcow2" or "raw", or "" if none is recorded.
+	//
+	// Reads of the image's unallocated clusters are served from the
+	// backing image, and read as zeros past its end. The caller owns
+	// the returned SizeReaderAt, and must keep it open while using the
+	// image.
+	//
+	// If nil, opening an image with a backing file fails.
+	OpenBacking func(name, format string) (SizeReaderAt, error)
+}
+
+// Open opens a qcow2 image for reading. It fails for images with
+// backing files; see [OpenOptions].
 // The returned [*Image] is safe for concurrent use.
 func Open(r io.ReaderAt) (*Image, error) {
+	return OpenOptions(r, Options{})
+}
 
+// OpenOptions opens a qcow2 image for reading with the given options.
+// The returned [*Image] is safe for concurrent use.
+func OpenOptions(r io.ReaderAt, opts Options) (*Image, error) {
 	var buf [112]byte
 	n, _ := r.ReadAt(buf[:], 0)
 	if n < 72 {
@@ -122,8 +165,9 @@ func Open(r io.ReaderAt) (*Image, error) {
 	}
 
 	backingFileOffset := binary.BigEndian.Uint64(buf[8:16])
-	if backingFileOffset != 0 {
-		return nil, errors.New("qcow2: backing files not supported")
+	backingFileSize := binary.BigEndian.Uint32(buf[16:20])
+	if backingFileOffset != 0 && opts.OpenBacking == nil {
+		return nil, errors.New("qcow2: image has a backing file, but no Options.OpenBacking")
 	}
 
 	clusterBits := binary.BigEndian.Uint32(buf[20:24])
@@ -211,6 +255,12 @@ func Open(r io.ReaderAt) (*Image, error) {
 		},
 	}
 
+	if backingFileOffset != 0 {
+		if err := img.openBacking(r, version, buf[:n], backingFileOffset, backingFileSize, opts.OpenBacking); err != nil {
+			return nil, err
+		}
+	}
+
 	if img.compressionType == 1 {
 		dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(0))
 		if err != nil {
@@ -229,6 +279,72 @@ func Open(r io.ReaderAt) (*Image, error) {
 	}
 
 	return img, nil
+}
+
+// openBacking reads the backing file's name and format from the image and
+// opens it with open. hdr is the start of the header, of the given version.
+func (img *Image) openBacking(r io.ReaderAt, version uint32, hdr []byte, nameOff uint64, nameLen uint32, open func(name, format string) (SizeReaderAt, error)) error {
+	if nameLen == 0 || nameLen > maxBackingNameLen {
+		return fmt.Errorf("qcow2: invalid backing file name length %d", nameLen)
+	}
+	if nameOff >= uint64(img.clusterSize) {
+		return fmt.Errorf("qcow2: backing file name at offset %d, past the first cluster", nameOff)
+	}
+	name := make([]byte, nameLen)
+	if _, err := r.ReadAt(name, int64(nameOff)); err != nil {
+		return fmt.Errorf("qcow2: reading backing file name: %w", err)
+	}
+	format, err := readBackingFormat(r, version, hdr, img.clusterSize)
+	if err != nil {
+		return err
+	}
+	b, err := open(string(name), format)
+	if err != nil {
+		return fmt.Errorf("qcow2: opening backing file %q: %w", name, err)
+	}
+	img.backing = b
+	img.backingSize = b.Size()
+	return nil
+}
+
+// readBackingFormat returns the backing format name from the image's header
+// extensions, or "" if there is none. Header extensions follow the header
+// and end at the first cluster's end, if not before.
+func readBackingFormat(r io.ReaderAt, version uint32, hdr []byte, clusterSize int64) (string, error) {
+	off := int64(72) // a v2 header's length
+	if version == 3 {
+		off = int64(binary.BigEndian.Uint32(hdr[100:104]))
+		if off < 104 || off >= clusterSize {
+			return "", fmt.Errorf("qcow2: invalid header length %d", off)
+		}
+	}
+	var ext [8]byte
+	for off+8 <= clusterSize {
+		if _, err := r.ReadAt(ext[:], off); err != nil {
+			return "", fmt.Errorf("qcow2: reading header extension: %w", err)
+		}
+		typ := binary.BigEndian.Uint32(ext[0:4])
+		n := int64(binary.BigEndian.Uint32(ext[4:8]))
+		off += 8
+		if typ == 0 {
+			break
+		}
+		if off+n > clusterSize {
+			return "", fmt.Errorf("qcow2: header extension 0x%x of %d bytes overruns the first cluster", typ, n)
+		}
+		if typ == extBackingFormat {
+			if n > 64 {
+				return "", fmt.Errorf("qcow2: backing format name of %d bytes is too long", n)
+			}
+			b := make([]byte, n)
+			if _, err := r.ReadAt(b, off); err != nil {
+				return "", fmt.Errorf("qcow2: reading backing format: %w", err)
+			}
+			return string(b), nil
+		}
+		off += (n + 7) &^ 7
+	}
+	return "", nil
 }
 
 // Size returns the virtual size of the disk image in bytes.
@@ -279,16 +395,12 @@ func (img *Image) readFromCluster(p []byte, off int64) (int, error) {
 	img.ClusterReads.Add(1)
 
 	if l1i >= int64(len(img.l1Table)) {
-		img.ClusterHoles.Add(1)
-		clear(p)
-		return len(p), nil
+		return img.readUnallocated(p, off)
 	}
 
 	l2Off := img.l1Table[l1i] & l1eOffsetMask
 	if l2Off == 0 {
-		img.ClusterHoles.Add(1)
-		clear(p)
-		return len(p), nil
+		return img.readUnallocated(p, off)
 	}
 
 	l2, err := img.getL2Table(l2Off)
@@ -311,9 +423,7 @@ func (img *Image) readFromCluster(p []byte, off int64) (int, error) {
 
 	host := entry & l2eOffsetMask
 	if host == 0 {
-		img.ClusterHoles.Add(1)
-		clear(p)
-		return len(p), nil
+		return img.readUnallocated(p, off)
 	}
 
 	img.ClusterStandard.Add(1)
@@ -322,6 +432,31 @@ func (img *Image) readFromCluster(p []byte, off int64) (int, error) {
 		return n, nil
 	}
 	return n, err
+}
+
+// readUnallocated reads p at virtual offset off within an unallocated
+// cluster, from the backing image if there is one, and as zeros otherwise.
+func (img *Image) readUnallocated(p []byte, off int64) (int, error) {
+	if img.backing == nil {
+		img.ClusterHoles.Add(1)
+		clear(p)
+		return len(p), nil
+	}
+	img.ClusterBacking.Add(1)
+	n := 0
+	if off < img.backingSize {
+		want := int(min(int64(len(p)), img.backingSize-off))
+		var err error
+		n, err = img.backing.ReadAt(p[:want], off)
+		if n < want {
+			if err == nil {
+				err = io.ErrUnexpectedEOF
+			}
+			return n, fmt.Errorf("qcow2: reading backing image: %w", err)
+		}
+	}
+	clear(p[n:])
+	return len(p), nil
 }
 
 func (img *Image) getL2Table(off uint64) ([]uint64, error) {
